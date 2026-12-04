@@ -17,6 +17,12 @@ nbody.o: nbody.cu
 $(EXE): $(OBJ)
 	$(NVCC) $(OBJ) -o $(EXE) $(LD_FLAGS)
 
+nbody_sec: nbody.c
+	gcc nbody.c -o nbody_sec -O2 -Wall -Wextra -lm
+
+generar_video: generar_video.c
+	gcc generar_video.c -o generar_video -O2 -Wall -Wextra
+
 clean:
 	rm -rf *.o $(EXE) frame_*.png submit-NBODY.*
 

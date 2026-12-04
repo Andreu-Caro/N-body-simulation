@@ -1,5 +1,7 @@
 # Ejecutables y binarios
 nbody
+nbody_sec
+generar_video
 nbody_cuda
 *.exe
 *.out
@@ -18,6 +20,7 @@ nbody_cuda
 # Frames generados por la simulación
 frame_*.png
 frames/
+posiciones.bin
 *.mp4
 *.gif
 

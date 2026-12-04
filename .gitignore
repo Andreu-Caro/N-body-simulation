@@ -1,5 +1,7 @@
 # Ejecutables y binarios
 nbody
+nbody_sec
+generar_video
 nbody_cuda
 *.exe
 *.out

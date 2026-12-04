@@ -22,9 +22,10 @@
 #SBATCH --gres=gpu:rtx3080:1
 
 export PATH=/Soft/cuda/13.3/bin:$PATH
-
+export LD_LIBRARY_PATH=/Soft/cuda/13.3/lib64:$LD_LIBRARY_PATH
 
 #./kernel00.exe
 
-
+#nsys nvprof --print-gpu-trace ./kernel00.exe 300000 N
+#nsys nvprof --print-gpu-trace ./kernel01.exe 300000 N
 

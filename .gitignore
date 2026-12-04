@@ -1,0 +1,35 @@
+# Ejecutables y binarios
+nbody
+nbody_cuda
+*.exe
+*.out
+*.o
+*.obj
+
+# Salida de CUDA / nvcc
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.cubin
+*.ptx
+*.fatbin
+
+# Frames generados por la simulación
+frame_*.png
+frames/
+*.mp4
+*.gif
+
+# Perfilado
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+gmon.out
+
+# Editores / sistema
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

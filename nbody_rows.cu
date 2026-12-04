@@ -50,23 +50,16 @@ void InitBodies(Body *p, int N) {
   }
 }
 
-void SaveImage(const Body *p, int N, int iter) {
-    unsigned char *img = (unsigned char*)calloc(IMG_W * IMG_H * 3, 1);
+void savePositions(FILE *fp, const Body *p, int N, float *buf) {
     for (int i = 0; i < N; i++) {
-        int px = (int)((p[i].x + 1.5f) / 3.0f * IMG_W);
-        int py = (int)((p[i].y + 1.5f) / 3.0f * IMG_H);
-        if (px >= 0 && px < IMG_W && py >= 0 && py < IMG_H) {
-            int idx = (py * IMG_W + px) * 3;
-            img[idx] = 255; img[idx + 1] = 255; img[idx + 2] = 255;
-        }
+        buf[3 * i]     = p[i].x;
+        buf[3 * i + 1] = p[i].y;
+        buf[3 * i + 2] = p[i].z;
     }
-    char name[64];
-    sprintf(name, "rows_iter_%03d.png", iter);
-    stbi_write_png(name, IMG_W, IMG_H, 3, img, IMG_W * 3);
-    free(img);
+    fwrite(buf, sizeof(float), (size_t)N * 3, fp);
 }
 
-// Filas
+// Filas --- 
 __global__ void ForceRows(Body *p, int N, float tstep) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < N) {
@@ -88,10 +81,7 @@ __global__ void ForceRows(Body *p, int N, float tstep) {
         p[i].vy += tstep * Fy;
         p[i].vz += tstep * Fz;
     }
-}
 
-__global__ void UpdatePositions(Body *p, int N, float tstep) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < N) {
         p[i].x += p[i].vx * tstep;
         p[i].y += p[i].vy * tstep;
@@ -101,18 +91,18 @@ __global__ void UpdatePositions(Body *p, int N, float tstep) {
 
 
 void InitBodies(Body *p, int N);
-void SaveImage(const Body *p, int N, int iter);
+void savePositions(FILE *fp, const Body *p, int N, float *buf);
 int TestNBody(int N, int maxIt, float tstep, Body *init, Body *res);
 
 int main(int argc, char** argv) {
     int N = 4096;
     int maxIt = 10;
-    int genImg = 0;
+    int guardarPosiciones = 1;
     float tstep = 0.01f;
     size_t numBytes;
     int nBlocks, nThreads;
 
-    float TiempoTotal, TiempoKernel;
+    float TiempoTotal, TiempoKernel, t1, t2, TiempoLanzado;
     cudaEvent_t E0, E1, E2, E3;
     Body *h_p, *h_r;
     Body *d_p;
@@ -127,11 +117,11 @@ int main(int argc, char** argv) {
     } else if (argc > 3) {
         N = atoi(argv[1]);
         maxIt = atoi(argv[2]);
-        genImg = atoi(argv[3]);
+        guardarPosiciones = atoi(argv[3]);
     } else if (argc > 4) {
         N = atoi(argv[1]);
         maxIt = atoi(argv[2]);
-        genImg = atoi(argv[3]);
+        guardarPosiciones = atoi(argv[3]);
         test = *argv[4];
     }
     else {
@@ -159,39 +149,59 @@ int main(int argc, char** argv) {
         h_r = (Body*) malloc(numBytes);
     }
 
+    Body *p = (Body*)malloc(N*sizeof(Body));
+    float *posBuf = NULL;
+    FILE *fp = NULL;
+    if (guardarPosiciones) {
+        fp = fopen(OUTPUT_FILE, "wb");
+        if (!fp) {
+            fprintf(stderr, "Error al abrir %s para escritura\n", OUTPUT_FILE);
+            free(p);
+            return 1;
+        }
+        posBuf = (float*)malloc((size_t)N * 3 * sizeof(float));
+        // Cabecera binaria: N (int) y maxIt (int)
+        int header[2] = { N, maxIt };
+        fwrite(header, sizeof(int), 2, fp);
+    }
+
     ///NBody
     InitBodies(h_p, N);
-    
-    cudaEventRecord(E0, 0);
-    cudaEventSynchronize(E0);
+    for(int iter = 0; iter < 12; ++iter) {
+        cudaEventRecord(E0, 0);
+        cudaEventSynchronize(E0);
 
-    // Obtener Memoria en el device
-    cudaMalloc((void**)&d_p, numBytes);
+        // Obtener Memoria en el device
+        cudaMalloc((void**)&d_p, numBytes);
 
-    // Copiar datos desde el host en el device
-    cudaMemcpy(d_p, h_p, numBytes, cudaMemcpyHostToDevice);
+        // Copiar datos desde el host en el device
+        cudaMemcpy(d_p, h_p, numBytes, cudaMemcpyHostToDevice);
 
-    cudaEventRecord(E1, 0);
-    cudaEventSynchronize(E1);
-    for (int it = 0; it < maxIt; ++it) {
-        ForceRows<<<nBlocks, nThreads>>>(d_p, N, tstep);
-        UpdatePositions<<<nBlocks, nThreads>>>(d_p, N, tstep);
+        cudaEventRecord(E1, 0);
+        cudaEventSynchronize(E1);
+        for (int it = 0; it < maxIt; ++it) {
+            ForceRows<<<nBlocks, nThreads>>>(d_p, N, tstep);
+            if (fp) savePositions(fp, p, N, posBuf);
+        
+        }
+        cudaEventRecord(E2, 0);
+        cudaEventSynchronize(E2);
+        //cudaGetLastError();
+
+        // Obtener el resultado desde el host
+        cudaMemcpy(h_r, d_p, numBytes, cudaMemcpyDeviceToHost);
+
+        // Liberar Memoria del device
+        cudaFree(d_p);
+
+        cudaEventRecord(E3, 0);
+        cudaEventSynchronize(E3);
+        cudaEventElapsedTime(&TiempoTotal,  E0, E3);
+        cudaEventElapsedTime(&TiempoKernel, E1, E2);
+        if (iter >= 8) TiempoLanzado += TiempoKernel;
     }
-    cudaEventRecord(E2, 0);
-    cudaEventSynchronize(E2);
-    //cudaGetLastError();
 
-    // Obtener el resultado desde el host
-    cudaMemcpy(h_r, d_p, numBytes, cudaMemcpyDeviceToHost);
-
-    // Liberar Memoria del device
-    cudaFree(d_p);
-
-    cudaEventRecord(E3, 0);
-    cudaEventSynchronize(E3);
-
-    cudaEventElapsedTime(&TiempoTotal,  E0, E3);
-    cudaEventElapsedTime(&TiempoKernel, E1, E2);
+    TiempoLanzado /= 4; 
 
     double flops = FLOPS_PER_INTERACTION * (double)N * (double)N * (double)maxIt;
 
@@ -203,6 +213,7 @@ int main(int argc, char** argv) {
             else printf("NO usa Pinned Memory\n");
     printf("Tiempo Global: %4.6f milseg\n", TiempoTotal);
     printf("Tiempo Kernel: %4.6f milseg\n", TiempoKernel);
+    printf("Tiempo Lanzado: %4.6f milseg\n", TiempoLanzado);
     printf("Rendimiento Global: %4.2f GFLOPS\n", flops / (1000000.0 * TiempoTotal));
     printf("Rendimiento Kernel: %4.2f GFLOPS\n", flops / (1000000.0 * TiempoKernel));
     

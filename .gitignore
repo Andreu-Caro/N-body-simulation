@@ -18,6 +18,7 @@ nbody_cuda
 # Frames generados por la simulación
 frame_*.png
 frames/
+posiciones.bin
 *.mp4
 *.gif
 

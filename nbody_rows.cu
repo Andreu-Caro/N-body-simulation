@@ -54,6 +54,7 @@ typedef struct {
 // Filas --- 
 __global__ void ForceRows(Body *p, int N, float tstep) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float invN = 1.0/(float)N;
     if (i < N) {
         float Fx = 0.0f, Fy = 0.0f, Fz = 0.0f;
         float xi = p[i].x, yi = p[i].y, zi = p[i].z;
@@ -92,6 +93,7 @@ float GetTime(void) {
     return ((float)tim.tv_sec + (float)tim.tv_usec / 1000000.0f) * 1000.0f;
 }
 
+double WallTime(void);
 void InitBodies(Body *p, int N);
 void SavePositions(FILE *fp, const Body *p, int N, float *buf);
 void SaveFrames(int N, int maxIt, float tstep, Body *h_init, int nBlocks, int nThreads);
@@ -164,7 +166,7 @@ int main(int argc, char** argv) {
     InitBodies(h_p, N);
     // Obtener Memoria en el device
     cudaMalloc((void**)&d_p, numBytes);
-    for(int iter = 0; iter < 12; ++iter) {
+    for(int r = 0; r < NREP; ++r) {
         cudaEventRecord(E0, 0);
         //cudaEventSynchronize(E0);
 
@@ -192,7 +194,6 @@ int main(int argc, char** argv) {
         cudaEventElapsedTime(&eKer,  E1, E2);
         cudaEventElapsedTime(&eDtH,  E2, E3);
         cudaEventElapsedTime(&eGlob, E0, E3);
-        if (iter >= 8) TiempoLanzado += TiempoKernel;
 
         #ifdef VERBOSE
         printf("Rep %2d: HtD %9.4f | Kernel %9.4f | DtH %9.4f | Global %9.4f ms | Lanzar %9.1f us\n",
@@ -318,6 +319,7 @@ int error(float a, float b) {
 }
 
 void ForceCPU(Body *p, int N, float tstep) {
+  float invN = 1.0/(float)N;
   for (int i = 0; i < N; ++i) {
     float Fx = 0.0f, Fy = 0.0f, Fz = 0.0f;
     for (int j = 0; j < N; ++j) {
@@ -328,7 +330,9 @@ void ForceCPU(Body *p, int N, float tstep) {
       float invDist3 = invDist * invDist * invDist;
       Fx += dx * invDist3; Fy += dy * invDist3; Fz += dz * invDist3;
     }
-    p[i].vx += tstep * Fx; p[i].vy += tstep * Fy; p[i].vz += tstep * Fz;
+    p[i].vx += tstep * invN * Fx; 
+    p[i].vy += tstep * invN * Fy; 
+    p[i].vz += tstep * invN * Fz;
   }
 }
 

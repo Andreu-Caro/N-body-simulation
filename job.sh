@@ -24,7 +24,9 @@
 export PATH=/Soft/cuda/13.3/bin:$PATH
 export LD_LIBRARY_PATH=/Soft/cuda/13.3/lib64:$LD_LIBRARY_PATH
 
-#./kernel00.exe
+./nbody_rows.exe 4096 10 0 Y
+./nbody_cols.exe 4096 10 0 Y
+./nbody_elem.exe 4096 10 0 Y
 
 #nsys nvprof --print-gpu-trace ./kernel00.exe 300000 N
 #nsys nvprof --print-gpu-trace ./kernel01.exe 300000 N

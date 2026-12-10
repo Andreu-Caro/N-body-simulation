@@ -87,7 +87,6 @@ int main(int argc, char** argv) {
     int N = 4096;
     int maxIt = 10;
     int guardarPosiciones = 0;
-    char test = 'S';
     float tstep = 0.01f;
     size_t numBytes;
 
@@ -100,10 +99,8 @@ int main(int argc, char** argv) {
     double tLanz = 0.0;
     double w1, w2, TiempoContexto;
 
-    if (argc < 2) {
-        printf("Usage: ./exe N [maxIt] [guardarPos] [test(S/N)]\n");
-        exit(0);
-    }
+    char test = 'S';
+
     if (argc >= 2) N = atoi(argv[1]);
     if (argc >= 3) maxIt = atoi(argv[2]);
     if (argc >= 4) guardarPosiciones = atoi(argv[3]);

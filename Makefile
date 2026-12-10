@@ -7,12 +7,12 @@ NVCC_FLAGS  = -O3 -Wno-deprecated-gpu-targets -I$(CUDA_HOME)/include $(ARCH) --p
 LD_FLAGS    = -lcudart -Xlinker -rpath,$(CUDA_HOME)/lib64 -I$(CUDA_HOME)/sdk/CUDALibraries/common/lib
 
 EXE         = nbody.exe
-OBJMan	    = nbody.o
+OBJ	    = nbody_rows.o
 
 default: $(EXE)
 
-nbody.o: nbody.cu
-	$(NVCC) -c -o $@ nbody.cu $(NVCC_FLAGS)
+nbody_rows.o: nbody_rows.cu
+	$(NVCC) -c -o $@ nbody_rows.cu $(NVCC_FLAGS)
 
 $(EXE): $(OBJ)
 	$(NVCC) $(OBJ) -o $(EXE) $(LD_FLAGS)

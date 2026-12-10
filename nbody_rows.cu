@@ -116,26 +116,12 @@ int main(int argc, char** argv) {
     double tLanz = 0.0;
     double w1, w2, TiempoContexto;
 
-    char test;
+    char test = 'S';
 
-    if (argc == 2) {
-        N = atoi(argv[1]);
-    } else if (argc > 2) {
-        N = atoi(argv[1]);
-        maxIt = atoi(argv[2]);
-    } else if (argc > 3) {
-        N = atoi(argv[1]);
-        maxIt = atoi(argv[2]);
-        guardarPosiciones = atoi(argv[3]);
-    } else if (argc > 4) {
-        N = atoi(argv[1]);
-        maxIt = atoi(argv[2]);
-        guardarPosiciones = atoi(argv[3]);
-        test = *argv[4];
-    }
-    else {
-         printf("Usage: ./exe N maxIt test [genImg]\n"); exit(0);
-    }
+    if (argc >= 2) N = atoi(argv[1]);
+    if (argc >= 3) maxIt = atoi(argv[2]);
+    if (argc >= 4) guardarPosiciones = atoi(argv[3]);
+    if (argc >= 5) test = *argv[4];
 
     nThreads = BLOCK_SIZE;
     nBlocks = (N + nThreads - 1) / nThreads;

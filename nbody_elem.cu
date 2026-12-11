@@ -49,22 +49,64 @@ typedef struct {
     float x, y, z, vx, vy, vz;
 } Body;
 
+// Elemento 2D (con Shared Memory + Reducción por fila) ---
 __global__ void ForceElem2D(Body *p, int N, float tstep) {
-    int j = blockIdx.x * blockDim.x + threadIdx.x;
-    int i = blockIdx.y * blockDim.y + threadIdx.y;
-    float invN = 1.0f / (float)N;
+    __shared__ float sh_ix[TILE_2D], sh_iy[TILE_2D], sh_iz[TILE_2D];
+    __shared__ float sh_jx[TILE_2D], sh_jy[TILE_2D], sh_jz[TILE_2D];
+    __shared__ float sh_fx[TILE_2D][TILE_2D];
+    __shared__ float sh_fy[TILE_2D][TILE_2D];
+    __shared__ float sh_fz[TILE_2D][TILE_2D];
 
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int j = blockIdx.x * TILE_2D + tx;
+    int i = blockIdx.y * TILE_2D + ty;
+
+    if (tx == 0 && i < N) {
+        sh_ix[ty] = p[i].x;
+        sh_iy[ty] = p[i].y;
+        sh_iz[ty] = p[i].z;
+    }
+    if (ty == 0 && j < N) {
+        sh_jx[tx] = p[j].x;
+        sh_jy[tx] = p[j].y;
+        sh_jz[tx] = p[j].z;
+    }
+    __syncthreads();
+
+    float fx = 0.0f, fy = 0.0f, fz = 0.0f;
     if (i < N && j < N) {
-        float dx = p[j].x - p[i].x;
-        float dy = p[j].y - p[i].y;
-        float dz = p[j].z - p[i].z;
+        float dx = sh_jx[tx] - sh_ix[ty];
+        float dy = sh_jy[tx] - sh_iy[ty];
+        float dz = sh_jz[tx] - sh_iz[ty];
 
         float invDist = 1.0f / sqrtf(dx*dx + dy*dy + dz*dz + SOFTENING);
         float invDist3 = invDist * invDist * invDist;
 
-        atomicAdd(&p[i].vx, tstep * invN * dx * invDist3);
-        atomicAdd(&p[i].vy, tstep * invN * dy * invDist3);
-        atomicAdd(&p[i].vz, tstep * invN * dz * invDist3);
+        fx = dx * invDist3;
+        fy = dy * invDist3;
+        fz = dz * invDist3;
+    }
+
+    sh_fx[ty][tx] = fx;
+    sh_fy[ty][tx] = fy;
+    sh_fz[ty][tx] = fz;
+    __syncthreads();
+
+    for (int stride = TILE_2D / 2; stride > 0; stride >>= 1) {
+        if (tx < stride) {
+            sh_fx[ty][tx] += sh_fx[ty][tx + stride];
+            sh_fy[ty][tx] += sh_fy[ty][tx + stride];
+            sh_fz[ty][tx] += sh_fz[ty][tx + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tx == 0 && i < N) {
+        float scale = tstep / (float)N;
+        atomicAdd(&p[i].vx, scale * sh_fx[ty][0]);
+        atomicAdd(&p[i].vy, scale * sh_fy[ty][0]);
+        atomicAdd(&p[i].vz, scale * sh_fz[ty][0]);
     }
 }
 
@@ -169,7 +211,7 @@ int main(int argc, char** argv) {
     tHtD /= NULT; tKer /= NULT; tDtH /= NULT; tGlob /= NULT; tLanz /= NULT;
     double flops = FLOPS_PER_INTERACTION * (double)N * (double)N * (double)maxIt;
 
-    printf("\nKERNEL POR ELEMENTO (2D)\n");
+    printf("\nKERNEL POR ELEMENTO 2D (SHARED MEMORY)\n");
     printf("N: %d | Iter: %d\n", N, maxIt);
     printf("Block 2D: %dx%d (%d threads)\n", dimBlock2D.x, dimBlock2D.y, dimBlock2D.x * dimBlock2D.y);
     printf("Grid 2D: %dx%d (%d blocks)\n", dimGrid2D.x, dimGrid2D.y, dimGrid2D.x * dimGrid2D.y);

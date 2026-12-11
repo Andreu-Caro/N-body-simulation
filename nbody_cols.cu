@@ -45,24 +45,64 @@ typedef struct {
     float x, y, z, vx, vy, vz;
 } Body;
 
+// Columnas (con Shared Memory / Tiling) ---
 __global__ void ForceCols(Body *p, int N, float tstep) {
+    __shared__ float sh_x[BLOCK_SIZE];
+    __shared__ float sh_y[BLOCK_SIZE];
+    __shared__ float sh_z[BLOCK_SIZE];
+    __shared__ float sh_fx[BLOCK_SIZE];
+    __shared__ float sh_fy[BLOCK_SIZE];
+    __shared__ float sh_fz[BLOCK_SIZE];
+
     int j = blockIdx.x * blockDim.x + threadIdx.x;
-    float invN = 1.0f / (float)N;
+    float scale = tstep / (float)N;
+
+    float xj = 0.0f, yj = 0.0f, zj = 0.0f;
     if (j < N) {
-        float xj = p[j].x, yj = p[j].y, zj = p[j].z;
+        xj = p[j].x;
+        yj = p[j].y;
+        zj = p[j].z;
+    }
 
-        for (int i = 0; i < N; ++i) {
-            float dx = xj - p[i].x;
-            float dy = yj - p[i].y;
-            float dz = zj - p[i].z;
-
-            float invDist = 1.0f / sqrtf(dx*dx + dy*dy + dz*dz + SOFTENING);
-            float invDist3 = invDist * invDist * invDist;
-
-            atomicAdd(&p[i].vx, tstep * invN * dx * invDist3);
-            atomicAdd(&p[i].vy, tstep * invN * dy * invDist3);
-            atomicAdd(&p[i].vz, tstep * invN * dz * invDist3);
+    for (int tile = 0; tile < N; tile += BLOCK_SIZE) {
+        int i = tile + threadIdx.x;
+        if (i < N) {
+            sh_x[threadIdx.x] = p[i].x;
+            sh_y[threadIdx.x] = p[i].y;
+            sh_z[threadIdx.x] = p[i].z;
+            sh_fx[threadIdx.x] = 0.0f;
+            sh_fy[threadIdx.x] = 0.0f;
+            sh_fz[threadIdx.x] = 0.0f;
         }
+        __syncthreads();
+
+        int tileSize = (N - tile < BLOCK_SIZE) ? (N - tile) : BLOCK_SIZE;
+        if (j < N) {
+            int start = threadIdx.x % tileSize;
+            for (int step = 0; step < tileSize; ++step) {
+                int k = start + step;
+                if (k >= tileSize) k -= tileSize;
+
+                float dx = xj - sh_x[k];
+                float dy = yj - sh_y[k];
+                float dz = zj - sh_z[k];
+
+                float invDist = 1.0f / sqrtf(dx*dx + dy*dy + dz*dz + SOFTENING);
+                float invDist3 = invDist * invDist * invDist;
+
+                atomicAdd(&sh_fx[k], dx * invDist3);
+                atomicAdd(&sh_fy[k], dy * invDist3);
+                atomicAdd(&sh_fz[k], dz * invDist3);
+            }
+        }
+        __syncthreads();
+
+        if (i < N) {
+            atomicAdd(&p[i].vx, scale * sh_fx[threadIdx.x]);
+            atomicAdd(&p[i].vy, scale * sh_fy[threadIdx.x]);
+            atomicAdd(&p[i].vz, scale * sh_fz[threadIdx.x]);
+        }
+        __syncthreads();
     }
 }
 
@@ -165,7 +205,7 @@ int main(int argc, char** argv) {
     tHtD /= NULT; tKer /= NULT; tDtH /= NULT; tGlob /= NULT; tLanz /= NULT;
     double flops = FLOPS_PER_INTERACTION * (double)N * (double)N * (double)maxIt;
 
-    printf("\nKERNEL POR COLUMNAS\n");
+    printf("\nKERNEL POR COLUMNAS (SHARED MEMORY)\n");
     printf("N: %d | Iter: %d\n", N, maxIt);
     printf("nThreads: %d\n", nThreads);
     printf("nBlocks: %d\n", nBlocks);

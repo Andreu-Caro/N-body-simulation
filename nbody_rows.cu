@@ -18,7 +18,7 @@
 #endif
 
 #ifndef BLOCK_SIZE
-#define BLOCK_SIZE 256
+#define BLOCK_SIZE 1024
 #endif
 
 #ifndef PINNED
@@ -51,51 +51,25 @@ typedef struct {
 } Body;
 
 
-// Filas (con Shared Memory / Tiling) ---
+// Filas --- 
 __global__ void ForceRows(Body *p, int N, float tstep) {
-    __shared__ float sh_x[BLOCK_SIZE];
-    __shared__ float sh_y[BLOCK_SIZE];
-    __shared__ float sh_z[BLOCK_SIZE];
-
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    float invN = 1.0f / (float)N;
-
-    float Fx = 0.0f, Fy = 0.0f, Fz = 0.0f;
-    float xi = 0.0f, yi = 0.0f, zi = 0.0f;
-
+    float invN = 1.0/(float)N;
     if (i < N) {
-        xi = p[i].x;
-        yi = p[i].y;
-        zi = p[i].z;
-    }
+        float Fx = 0.0f, Fy = 0.0f, Fz = 0.0f;
+        float xi = p[i].x, yi = p[i].y, zi = p[i].z;
 
-    for (int tile = 0; tile < N; tile += BLOCK_SIZE) {
-        int j = tile + threadIdx.x;
-        if (j < N) {
-            sh_x[threadIdx.x] = p[j].x;
-            sh_y[threadIdx.x] = p[j].y;
-            sh_z[threadIdx.x] = p[j].z;
+        for (int j = 0; j < N; ++j) {
+            float dx = p[j].x - xi;
+            float dy = p[j].y - yi;
+            float dz = p[j].z - zi;
+
+            float invDist = 1.0f / sqrtf(dx*dx + dy*dy + dz*dz + SOFTENING);
+            float invDist3 = invDist * invDist * invDist;
+            Fx += dx * invDist3;
+            Fy += dy * invDist3;
+            Fz += dz * invDist3;
         }
-        __syncthreads();
-
-        int tileSize = (N - tile < BLOCK_SIZE) ? (N - tile) : BLOCK_SIZE;
-        if (i < N) {
-            for (int k = 0; k < tileSize; ++k) {
-                float dx = sh_x[k] - xi;
-                float dy = sh_y[k] - yi;
-                float dz = sh_z[k] - zi;
-
-                float invDist = 1.0f / sqrtf(dx*dx + dy*dy + dz*dz + SOFTENING);
-                float invDist3 = invDist * invDist * invDist;
-                Fx += dx * invDist3;
-                Fy += dy * invDist3;
-                Fz += dz * invDist3;
-            }
-        }
-        __syncthreads();
-    }
-
-    if (i < N) {
         p[i].vx += tstep * invN * Fx;
         p[i].vy += tstep * invN * Fy;
         p[i].vz += tstep * invN * Fz;
@@ -227,7 +201,7 @@ int main(int argc, char** argv) {
 
     double flops = FLOPS_PER_INTERACTION * (double)N * (double)N * (double)maxIt;
 
-    printf("\nKERNEL POR FILAS (SHARED MEMORY)\n");
+    printf("\nKERNEL POR FILAS\n");
     printf("N: %d | Iter: %d\n", N, maxIt);
     printf("nThreads: %d\n", nThreads);
     printf("nBlocks: %d\n", nBlocks);

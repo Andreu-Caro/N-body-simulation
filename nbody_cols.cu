@@ -18,6 +18,14 @@
 #define BLOCK_SIZE 1024
 #endif
 
+#if (BLOCK_SIZE & (BLOCK_SIZE - 1)) != 0
+#error "BLOCK_SIZE debe ser potencia de 2"
+#endif
+
+#ifndef TILE_I
+#define TILE_I 32
+#endif
+
 #ifndef PINNED
 #define PINNED 0
 #endif
@@ -45,17 +53,20 @@ typedef struct {
     float x, y, z, vx, vy, vz;
 } Body;
 
-// Columnas (con Shared Memory / Tiling) ---
-__global__ void ForceCols(Body *p, int N, float tstep) {
-    __shared__ float sh_x[BLOCK_SIZE];
-    __shared__ float sh_y[BLOCK_SIZE];
-    __shared__ float sh_z[BLOCK_SIZE];
+// Columnas (Shared Memory + Reducción en árbol por bloque + Reducción Global: 0 atomicAdd) ---
+__global__ void ForceCols(const Body *p, float *d_pfx, float *d_pfy, float *d_pfz, int N) {
+    __shared__ float sh_x[TILE_I];
+    __shared__ float sh_y[TILE_I];
+    __shared__ float sh_z[TILE_I];
+    __shared__ float sh_out_x[TILE_I];
+    __shared__ float sh_out_y[TILE_I];
+    __shared__ float sh_out_z[TILE_I];
     __shared__ float sh_fx[BLOCK_SIZE];
     __shared__ float sh_fy[BLOCK_SIZE];
     __shared__ float sh_fz[BLOCK_SIZE];
 
-    int j = blockIdx.x * blockDim.x + threadIdx.x;
-    float scale = tstep / (float)N;
+    int tid = threadIdx.x;
+    int j = blockIdx.x * blockDim.x + tid;
 
     float xj = 0.0f, yj = 0.0f, zj = 0.0f;
     if (j < N) {
@@ -64,25 +75,24 @@ __global__ void ForceCols(Body *p, int N, float tstep) {
         zj = p[j].z;
     }
 
-    for (int tile = 0; tile < N; tile += BLOCK_SIZE) {
-        int i = tile + threadIdx.x;
-        if (i < N) {
-            sh_x[threadIdx.x] = p[i].x;
-            sh_y[threadIdx.x] = p[i].y;
-            sh_z[threadIdx.x] = p[i].z;
-            sh_fx[threadIdx.x] = 0.0f;
-            sh_fy[threadIdx.x] = 0.0f;
-            sh_fz[threadIdx.x] = 0.0f;
+    size_t blockOffset = (size_t)blockIdx.x * (size_t)N;
+
+    for (int tile = 0; tile < N; tile += TILE_I) {
+        if (tid < TILE_I) {
+            int i = tile + tid;
+            if (i < N) {
+                sh_x[tid] = p[i].x;
+                sh_y[tid] = p[i].y;
+                sh_z[tid] = p[i].z;
+            }
         }
         __syncthreads();
 
-        int tileSize = (N - tile < BLOCK_SIZE) ? (N - tile) : BLOCK_SIZE;
-        if (j < N) {
-            int start = threadIdx.x % tileSize;
-            for (int step = 0; step < tileSize; ++step) {
-                int k = start + step;
-                if (k >= tileSize) k -= tileSize;
+        int tileSize = (N - tile < TILE_I) ? (N - tile) : TILE_I;
 
+        for (int k = 0; k < tileSize; ++k) {
+            float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+            if (j < N) {
                 float dx = xj - sh_x[k];
                 float dy = yj - sh_y[k];
                 float dz = zj - sh_z[k];
@@ -90,19 +100,60 @@ __global__ void ForceCols(Body *p, int N, float tstep) {
                 float invDist = 1.0f / sqrtf(dx*dx + dy*dy + dz*dz + SOFTENING);
                 float invDist3 = invDist * invDist * invDist;
 
-                atomicAdd(&sh_fx[k], dx * invDist3);
-                atomicAdd(&sh_fy[k], dy * invDist3);
-                atomicAdd(&sh_fz[k], dz * invDist3);
+                fx = dx * invDist3;
+                fy = dy * invDist3;
+                fz = dz * invDist3;
             }
-        }
-        __syncthreads();
 
-        if (i < N) {
-            atomicAdd(&p[i].vx, scale * sh_fx[threadIdx.x]);
-            atomicAdd(&p[i].vy, scale * sh_fy[threadIdx.x]);
-            atomicAdd(&p[i].vz, scale * sh_fz[threadIdx.x]);
+            sh_fx[tid] = fx;
+            sh_fy[tid] = fy;
+            sh_fz[tid] = fz;
+            __syncthreads();
+
+            // Reducción paralela en árbol en shared memory (0 atomicAdd)
+            for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    sh_fx[tid] += sh_fx[tid + stride];
+                    sh_fy[tid] += sh_fy[tid + stride];
+                    sh_fz[tid] += sh_fz[tid + stride];
+                }
+                __syncthreads();
+            }
+
+            if (tid == 0) {
+                sh_out_x[k] = sh_fx[0];
+                sh_out_y[k] = sh_fy[0];
+                sh_out_z[k] = sh_fz[0];
+            }
+            __syncthreads();
+        }
+
+        // Escritura coalescida del tile en el buffer global del bloque (0 atomicAdd globales)
+        if (tid < tileSize) {
+            size_t outIdx = blockOffset + (size_t)(tile + tid);
+            d_pfx[outIdx] = sh_out_x[tid];
+            d_pfy[outIdx] = sh_out_y[tid];
+            d_pfz[outIdx] = sh_out_z[tid];
         }
         __syncthreads();
+    }
+}
+
+__global__ void ReduceForces(Body *p, const float *d_pfx, const float *d_pfy, const float *d_pfz,
+                             int N, int nBlocks, float tstep) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) {
+        float Fx = 0.0f, Fy = 0.0f, Fz = 0.0f;
+        for (int b = 0; b < nBlocks; ++b) {
+            size_t idx = (size_t)b * (size_t)N + (size_t)i;
+            Fx += d_pfx[idx];
+            Fy += d_pfy[idx];
+            Fz += d_pfz[idx];
+        }
+        float scale = tstep / (float)N;
+        p[i].vx += scale * Fx;
+        p[i].vy += scale * Fy;
+        p[i].vz += scale * Fz;
     }
 }
 
@@ -132,6 +183,8 @@ int main(int argc, char** argv) {
     cudaEvent_t E0, E1, E2, E3;
     Body *h_p, *h_r;
     Body *d_p;
+    float *d_pfx, *d_pfy, *d_pfz;
+    size_t partialBytes;
 
     float eHtD, eKer, eDtH, eGlob;
     float tHtD = 0.0f, tKer = 0.0f, tDtH = 0.0f, tGlob = 0.0f;
@@ -168,7 +221,11 @@ int main(int argc, char** argv) {
     }
 
     InitBodies(h_p, N);
+    partialBytes = (size_t)nBlocks * (size_t)N * sizeof(float);
     CUDA_CHECK(cudaMalloc((void**)&d_p, numBytes));
+    CUDA_CHECK(cudaMalloc((void**)&d_pfx, partialBytes));
+    CUDA_CHECK(cudaMalloc((void**)&d_pfy, partialBytes));
+    CUDA_CHECK(cudaMalloc((void**)&d_pfz, partialBytes));
 
     for (int r = 0; r < NREP; ++r) {
         cudaEventRecord(E0, 0);
@@ -177,7 +234,8 @@ int main(int argc, char** argv) {
         cudaEventRecord(E1, 0);
         w1 = WallTime();
         for (int it = 0; it < maxIt; ++it) {
-            ForceCols<<<nBlocks, nThreads>>>(d_p, N, tstep);
+            ForceCols<<<nBlocks, nThreads>>>(d_p, d_pfx, d_pfy, d_pfz, N);
+            ReduceForces<<<nBlocks, nThreads>>>(d_p, d_pfx, d_pfy, d_pfz, N, nBlocks, tstep);
             UpdatePositions<<<nBlocks, nThreads>>>(d_p, N, tstep);
         }
         w2 = WallTime();
@@ -201,11 +259,14 @@ int main(int argc, char** argv) {
         }
     }
     CUDA_CHECK(cudaFree(d_p));
+    CUDA_CHECK(cudaFree(d_pfx));
+    CUDA_CHECK(cudaFree(d_pfy));
+    CUDA_CHECK(cudaFree(d_pfz));
 
     tHtD /= NULT; tKer /= NULT; tDtH /= NULT; tGlob /= NULT; tLanz /= NULT;
     double flops = FLOPS_PER_INTERACTION * (double)N * (double)N * (double)maxIt;
 
-    printf("\nKERNEL POR COLUMNAS (SHARED MEMORY)\n");
+    printf("\nKERNEL POR COLUMNAS (SHARED MEMORY + 0 ATOMICS)\n");
     printf("N: %d | Iter: %d\n", N, maxIt);
     printf("nThreads: %d\n", nThreads);
     printf("nBlocks: %d\n", nBlocks);
@@ -217,7 +278,7 @@ int main(int argc, char** argv) {
     printf("Tiempo Kernel: %4.6f milseg\n", tKer);
     printf("Tiempo DtH: %4.6f milseg\n", tDtH);
     printf("Tiempo Global (HtD + kernel + DtH): %4.6f milseg\n", tGlob);
-    printf("Tiempo Lanzado (CPU, %d lanzamientos): %4.1f us\n", 2 * maxIt, tLanz);
+    printf("Tiempo Lanzado (CPU, %d lanzamientos): %4.1f us\n", 3 * maxIt, tLanz);
     printf("Rendimiento Global: %4.2f GFLOPS\n", flops / (1000000.0 * tGlob));
     printf("Rendimiento Kernel: %4.2f GFLOPS\n", flops / (1000000.0 * tKer));
 
@@ -264,7 +325,9 @@ void SavePositions(FILE *fp, const Body *p, int N, float *buf) {
 
 void SaveFrames(int N, int maxIt, float tstep, Body *h_init, int nBlocks, int nThreads) {
     size_t numBytes = (size_t)N * sizeof(Body);
+    size_t partialBytes = (size_t)nBlocks * (size_t)N * sizeof(float);
     Body *d_p;
+    float *d_pfx, *d_pfy, *d_pfz;
     Body *h_tmp = (Body*)malloc(numBytes);
     float *posBuf = (float*)malloc((size_t)N * 3 * sizeof(float));
     FILE *fp = fopen(OUTPUT_FILE, "wb");
@@ -276,16 +339,23 @@ void SaveFrames(int N, int maxIt, float tstep, Body *h_init, int nBlocks, int nT
     int header[2] = { N, maxIt };
     fwrite(header, sizeof(int), 2, fp);
 
-    cudaMalloc((void**)&d_p, numBytes);
-    cudaMemcpy(d_p, h_init, numBytes, cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMalloc((void**)&d_p, numBytes));
+    CUDA_CHECK(cudaMalloc((void**)&d_pfx, partialBytes));
+    CUDA_CHECK(cudaMalloc((void**)&d_pfy, partialBytes));
+    CUDA_CHECK(cudaMalloc((void**)&d_pfz, partialBytes));
+    CUDA_CHECK(cudaMemcpy(d_p, h_init, numBytes, cudaMemcpyHostToDevice));
 
     for (int it = 0; it < maxIt; ++it) {
-        ForceCols<<<nBlocks, nThreads>>>(d_p, N, tstep);
+        ForceCols<<<nBlocks, nThreads>>>(d_p, d_pfx, d_pfy, d_pfz, N);
+        ReduceForces<<<nBlocks, nThreads>>>(d_p, d_pfx, d_pfy, d_pfz, N, nBlocks, tstep);
         UpdatePositions<<<nBlocks, nThreads>>>(d_p, N, tstep);
-        cudaMemcpy(h_tmp, d_p, numBytes, cudaMemcpyDeviceToHost);
+        CUDA_CHECK(cudaMemcpy(h_tmp, d_p, numBytes, cudaMemcpyDeviceToHost));
         SavePositions(fp, h_tmp, N, posBuf);
     }
-    cudaFree(d_p);
+    CUDA_CHECK(cudaFree(d_p));
+    CUDA_CHECK(cudaFree(d_pfx));
+    CUDA_CHECK(cudaFree(d_pfy));
+    CUDA_CHECK(cudaFree(d_pfz));
     fclose(fp);
     free(h_tmp);
     free(posBuf);

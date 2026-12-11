@@ -15,7 +15,7 @@
 #endif
 
 #ifndef BLOCK_SIZE
-#define BLOCK_SIZE 256
+#define BLOCK_SIZE 1024
 #endif
 
 #ifndef TILE_2D

@@ -15,12 +15,22 @@
 #endif
 
 #ifndef BLOCK_SIZE
-#define BLOCK_SIZE 256
+#define BLOCK_SIZE 1024
 #endif
 
 #ifndef TILE_2D
-#define TILE_2D 16
+#define TILE_2D 32
 #endif
+
+#if (TILE_2D & (TILE_2D - 1)) != 0
+#error "TILE_2D debe ser potencia de 2"
+#endif
+
+#ifndef COARSE_X
+#define COARSE_X 16
+#endif
+
+#define COLS_PER_BLOCK (TILE_2D * COARSE_X)
 
 #ifndef PINNED
 #define PINNED 0
@@ -49,22 +59,87 @@ typedef struct {
     float x, y, z, vx, vy, vz;
 } Body;
 
+// Elemento 2D (Shared Memory + Thread Coarsening en X + Carga Coalescida + Reducción por fila) ---
 __global__ void ForceElem2D(Body *p, int N, float tstep) {
-    int j = blockIdx.x * blockDim.x + threadIdx.x;
-    int i = blockIdx.y * blockDim.y + threadIdx.y;
-    float invN = 1.0f / (float)N;
+    __shared__ float sh_ix[TILE_2D], sh_iy[TILE_2D], sh_iz[TILE_2D];
+    __shared__ float sh_jx[COLS_PER_BLOCK], sh_jy[COLS_PER_BLOCK], sh_jz[COLS_PER_BLOCK];
+    __shared__ float sh_fx[TILE_2D][TILE_2D];
+    __shared__ float sh_fy[TILE_2D][TILE_2D];
+    __shared__ float sh_fz[TILE_2D][TILE_2D];
 
-    if (i < N && j < N) {
-        float dx = p[j].x - p[i].x;
-        float dy = p[j].y - p[i].y;
-        float dz = p[j].z - p[i].z;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int tid = ty * TILE_2D + tx;
+    int blockSize = TILE_2D * TILE_2D;
 
-        float invDist = 1.0f / sqrtf(dx*dx + dy*dy + dz*dz + SOFTENING);
-        float invDist3 = invDist * invDist * invDist;
+    int i_base = blockIdx.y * TILE_2D;
+    int j_base = blockIdx.x * COLS_PER_BLOCK;
+    int i = i_base + ty;
 
-        atomicAdd(&p[i].vx, tstep * invN * dx * invDist3);
-        atomicAdd(&p[i].vy, tstep * invN * dy * invDist3);
-        atomicAdd(&p[i].vz, tstep * invN * dz * invDist3);
+    // Carga 100% coalescida de las TILE_2D filas i
+    if (tid < TILE_2D) {
+        int i_load = i_base + tid;
+        if (i_load < N) {
+            sh_ix[tid] = p[i_load].x;
+            sh_iy[tid] = p[i_load].y;
+            sh_iz[tid] = p[i_load].z;
+        }
+    }
+
+    // Carga 100% coalescida de las COLS_PER_BLOCK columnas j
+    for (int idx = tid; idx < COLS_PER_BLOCK; idx += blockSize) {
+        int j_load = j_base + idx;
+        if (j_load < N) {
+            sh_jx[idx] = p[j_load].x;
+            sh_jy[idx] = p[j_load].y;
+            sh_jz[idx] = p[j_load].z;
+        }
+    }
+    __syncthreads();
+
+    float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+    if (i < N) {
+        float xi = sh_ix[ty];
+        float yi = sh_iy[ty];
+        float zi = sh_iz[ty];
+
+        for (int c = 0; c < COARSE_X; ++c) {
+            int col = c * TILE_2D + tx;
+            int j = j_base + col;
+            if (j < N) {
+                float dx = sh_jx[col] - xi;
+                float dy = sh_jy[col] - yi;
+                float dz = sh_jz[col] - zi;
+
+                float invDist = 1.0f / sqrtf(dx*dx + dy*dy + dz*dz + SOFTENING);
+                float invDist3 = invDist * invDist * invDist;
+
+                fx += dx * invDist3;
+                fy += dy * invDist3;
+                fz += dz * invDist3;
+            }
+        }
+    }
+
+    sh_fx[ty][tx] = fx;
+    sh_fy[ty][tx] = fy;
+    sh_fz[ty][tx] = fz;
+    __syncthreads();
+
+    for (int stride = TILE_2D / 2; stride > 0; stride >>= 1) {
+        if (tx < stride) {
+            sh_fx[ty][tx] += sh_fx[ty][tx + stride];
+            sh_fy[ty][tx] += sh_fy[ty][tx + stride];
+            sh_fz[ty][tx] += sh_fz[ty][tx + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tx == 0 && i < N) {
+        float scale = tstep / (float)N;
+        atomicAdd(&p[i].vx, scale * sh_fx[ty][0]);
+        atomicAdd(&p[i].vy, scale * sh_fy[ty][0]);
+        atomicAdd(&p[i].vz, scale * sh_fz[ty][0]);
     }
 }
 
@@ -107,7 +182,7 @@ int main(int argc, char** argv) {
     if (argc >= 5) test = *argv[4];
 
     dim3 dimBlock2D(TILE_2D, TILE_2D, 1);
-    dim3 dimGrid2D((N + TILE_2D - 1) / TILE_2D, (N + TILE_2D - 1) / TILE_2D, 1);
+    dim3 dimGrid2D((N + COLS_PER_BLOCK - 1) / COLS_PER_BLOCK, (N + TILE_2D - 1) / TILE_2D, 1);
 
     int nThreads1D = BLOCK_SIZE;
     int nBlocks1D = (N + nThreads1D - 1) / nThreads1D;
@@ -169,7 +244,7 @@ int main(int argc, char** argv) {
     tHtD /= NULT; tKer /= NULT; tDtH /= NULT; tGlob /= NULT; tLanz /= NULT;
     double flops = FLOPS_PER_INTERACTION * (double)N * (double)N * (double)maxIt;
 
-    printf("\nKERNEL POR ELEMENTO (2D)\n");
+    printf("\nKERNEL POR ELEMENTO 2D (SHARED MEMORY + COARSENING x%d)\n", COARSE_X);
     printf("N: %d | Iter: %d\n", N, maxIt);
     printf("Block 2D: %dx%d (%d threads)\n", dimBlock2D.x, dimBlock2D.y, dimBlock2D.x * dimBlock2D.y);
     printf("Grid 2D: %dx%d (%d blocks)\n", dimGrid2D.x, dimGrid2D.y, dimGrid2D.x * dimGrid2D.y);

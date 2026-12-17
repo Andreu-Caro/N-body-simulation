@@ -28,7 +28,7 @@ nbody_elem.o: nbody_elem.cu
 	$(NVCC) -c -o $@ nbody_elem.cu $(NVCC_FLAGS)
 
 nbody_4GPU.o: nbody_4GPU.cu
-	$(NVCC) -c -o $@ nbody_4PGU.cu $(NVCC_FLAGS)
+	$(NVCC) -c -o $@ nbody_4GPU.cu $(NVCC_FLAGS)
 
 
 $(EXE1): $(OBJ1)
@@ -41,7 +41,7 @@ $(EXE3): $(OBJ3)
 	$(NVCC) $(OBJ3) -o $(EXE3) $(LD_FLAGS)
 
 $(EXE4): $(OBJ4)
-	$(NVCC) $(OBJ3) -o $(EXE4) $(LD_FLAGS)
+	$(NVCC) $(OBJ4) -o $(EXE4) $(LD_FLAGS)
 
 nbody_sec: nbody.c
 	gcc nbody.c -o nbody_sec -O2 -Wall -Wextra -lm

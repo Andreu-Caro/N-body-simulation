@@ -14,7 +14,7 @@
 #endif
 
 #ifndef BLOCK_SIZE
-#define BLOCK_SIZE 256
+#define BLOCK_SIZE 1024
 #endif
 
 #ifndef TOL
@@ -43,7 +43,7 @@ typedef struct {
     float x, y, z, vx, vy, vz;
 } Body;
 
-__global__ void ForceRows4GPU(Body *d_mine, const Body *d_all, int chunk, int N, float tstep) {
+__global__ void ForceRows(Body *d_mine, const Body *d_all, int chunk, int N, float tstep) {
     __shared__ float sh_x[BLOCK_SIZE];
     __shared__ float sh_y[BLOCK_SIZE];
     __shared__ float sh_z[BLOCK_SIZE];
@@ -93,7 +93,7 @@ __global__ void ForceRows4GPU(Body *d_mine, const Body *d_all, int chunk, int N,
     }
 }
 
-__global__ void UpdatePositions4GPU(Body *d_mine, int chunk, float tstep) {
+__global__ void UpdatePositions(Body *d_mine, int chunk, float tstep) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < chunk) {
         d_mine[i].x += d_mine[i].vx * tstep;
@@ -104,6 +104,8 @@ __global__ void UpdatePositions4GPU(Body *d_mine, int chunk, float tstep) {
 
 double WallTime(void);
 void InitBodies(Body *p, int N);
+void SavePositions(FILE *fp, const Body *p, int N, float *buf);
+void SaveFrames(int N, int maxIt, float tstep, Body *h_init, int nBlocks, int nThreads);
 int TestNBody(int N, int maxIt, float tstep, Body *init, Body *res);
 
 int main(int argc, char** argv) {
@@ -111,10 +113,11 @@ int main(int argc, char** argv) {
     int maxIt = 10;
     char test = 'S';
     float tstep = 0.01f;
-
+    
     if (argc >= 2) N = atoi(argv[1]);
     if (argc >= 3) maxIt = atoi(argv[2]);
-    if (argc >= 4) test = *argv[3];
+    if (argc >= 4) guardarPosiciones = atoi(argv[3]);
+    if (argc >= 5) test = *argv[4];
 
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
@@ -298,6 +301,7 @@ int main(int argc, char** argv) {
     cudaSetDevice(1); cudaEventDestroy(X1);
     cudaSetDevice(2); cudaEventDestroy(X2);
     cudaSetDevice(3); cudaEventDestroy(X3);
+    if (guardarPosiciones) SaveFrames(N, maxIt, tstep, h_p, nBlocks, nThreads);
 
     if (test == 'N' || test == 'n') printf("NO TEST\n");
     else if (TestNBody(N, maxIt, tstep, h_init, h_all)) printf("TEST PASS\n");
@@ -324,6 +328,46 @@ void InitBodies(Body *p, int N) {
         p[i].vy = (2.0f * (rand() / (float)RAND_MAX) - 1.0f) * VEL_SCALE;
         p[i].vz = (2.0f * (rand() / (float)RAND_MAX) - 1.0f) * VEL_SCALE;
     }
+}
+void SavePositions(FILE *fp, const Body *p, int N, float *buf) {
+  for (int i = 0; i < N; i++) {
+    buf[3 * i]     = p[i].x;
+    buf[3 * i + 1] = p[i].y;
+    buf[3 * i + 2] = p[i].z;
+  }
+  fwrite(buf, sizeof(float), (size_t)N * 3, fp);
+}
+
+void SaveFrames(int N, int maxIt, float tstep, Body *h_init, int nBlocks, int nThreads) {
+  size_t numBytes = (size_t)N * sizeof(Body);
+  Body *d_p;
+  Body *h_tmp = (Body*)malloc(numBytes);
+  float *posBuf = (float*)malloc((size_t)N * 3 * sizeof(float));
+  FILE *fp = fopen(OUTPUT_FILE, "wb");
+  if (!h_tmp || !posBuf || !fp) {
+    fprintf(stderr, "Error al preparar la salida %s\n", OUTPUT_FILE);
+    if (fp) fclose(fp);
+    free(h_tmp); free(posBuf);
+    return;
+  }
+
+  int header[2] = { N, maxIt };
+  fwrite(header, sizeof(int), 2, fp);
+
+  cudaMalloc((void**)&d_p, numBytes);
+  cudaMemcpy(d_p, h_init, numBytes, cudaMemcpyHostToDevice);
+
+  for (int it = 0; it < maxIt; ++it) {
+    ForceRows<<<nBlocks, nThreads>>>(d_p, N, tstep);
+    UpdatePositions<<<nBlocks, nThreads>>>(d_p, N, tstep);
+    cudaMemcpy(h_tmp, d_p, numBytes, cudaMemcpyDeviceToHost);
+    SavePositions(fp, h_tmp, N, posBuf);
+  }
+
+  cudaFree(d_p);
+  fclose(fp);
+  free(h_tmp);
+  free(posBuf);
 }
 
 int error(float a, float b) {

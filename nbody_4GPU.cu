@@ -5,6 +5,9 @@
 #include <time.h>
 #include <cuda_runtime.h>
 
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
 #ifndef SOFTENING
 #define SOFTENING 1e-2f
 #endif
@@ -32,6 +35,8 @@
 #ifndef NUM_GPUS
 #define NUM_GPUS 4
 #endif
+
+#define OUTPUT_FILE "posiciones.bin"
 
 #define FLOPS_PER_INTERACTION 20.0
 
@@ -111,6 +116,7 @@ int TestNBody(int N, int maxIt, float tstep, Body *init, Body *res);
 int main(int argc, char** argv) {
     int N = 16384;
     int maxIt = 10;
+    int guardarPosiciones = 0;
     char test = 'S';
     float tstep = 0.01f;
     
@@ -301,7 +307,7 @@ int main(int argc, char** argv) {
     cudaSetDevice(1); cudaEventDestroy(X1);
     cudaSetDevice(2); cudaEventDestroy(X2);
     cudaSetDevice(3); cudaEventDestroy(X3);
-    if (guardarPosiciones) SaveFrames(N, maxIt, tstep, h_p, nBlocks, nThreads);
+    //if (guardarPosiciones) SaveFrames(N, maxIt, tstep, h_all, nBlocks, nThreads);
 
     if (test == 'N' || test == 'n') printf("NO TEST\n");
     else if (TestNBody(N, maxIt, tstep, h_init, h_all)) printf("TEST PASS\n");

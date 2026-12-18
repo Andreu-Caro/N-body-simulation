@@ -307,7 +307,7 @@ int main(int argc, char** argv) {
     cudaSetDevice(1); cudaEventDestroy(X1);
     cudaSetDevice(2); cudaEventDestroy(X2);
     cudaSetDevice(3); cudaEventDestroy(X3);
-    //if (guardarPosiciones) SaveFrames(N, maxIt, tstep, h_all, nBlocks, nThreads);
+    if (guardarPosiciones) SaveFrames(N, maxIt, tstep, h_init, nBlocks, nThreads);
 
     if (test == 'N' || test == 'n') printf("NO TEST\n");
     else if (TestNBody(N, maxIt, tstep, h_init, h_all)) printf("TEST PASS\n");
@@ -345,35 +345,108 @@ void SavePositions(FILE *fp, const Body *p, int N, float *buf) {
 }
 
 void SaveFrames(int N, int maxIt, float tstep, Body *h_init, int nBlocks, int nThreads) {
-  size_t numBytes = (size_t)N * sizeof(Body);
-  Body *d_p;
-  Body *h_tmp = (Body*)malloc(numBytes);
-  float *posBuf = (float*)malloc((size_t)N * 3 * sizeof(float));
-  FILE *fp = fopen(OUTPUT_FILE, "wb");
-  if (!h_tmp || !posBuf || !fp) {
-    fprintf(stderr, "Error al preparar la salida %s\n", OUTPUT_FILE);
-    if (fp) fclose(fp);
-    free(h_tmp); free(posBuf);
-    return;
-  }
+    int chunk = N / NUM_GPUS;
+    size_t numBytesAll   = (size_t)N * sizeof(Body);
+    size_t numBytesChunk = (size_t)chunk * sizeof(Body);
 
-  int header[2] = { N, maxIt };
-  fwrite(header, sizeof(int), 2, fp);
+    // Memoria pinned en el host para copias asincronas
+    Body *h_tmp = NULL;
+    CUDA_CHECK(cudaMallocHost((void**)&h_tmp, numBytesAll));
+    memcpy(h_tmp, h_init, numBytesAll);
 
-  cudaMalloc((void**)&d_p, numBytes);
-  cudaMemcpy(d_p, h_init, numBytes, cudaMemcpyHostToDevice);
+    float *posBuf = (float*)malloc((size_t)N * 3 * sizeof(float));
+    FILE *fp = fopen(OUTPUT_FILE, "wb");
+    if (!h_tmp || !posBuf || !fp) {
+        fprintf(stderr, "Error al preparar la salida %s\n", OUTPUT_FILE);
+        if (fp) fclose(fp);
+        if (h_tmp) cudaFreeHost(h_tmp);
+        free(posBuf);
+        return;
+    }
 
-  for (int it = 0; it < maxIt; ++it) {
-    ForceRows<<<nBlocks, nThreads>>>(d_p, N, tstep);
-    UpdatePositions<<<nBlocks, nThreads>>>(d_p, N, tstep);
-    cudaMemcpy(h_tmp, d_p, numBytes, cudaMemcpyDeviceToHost);
-    SavePositions(fp, h_tmp, N, posBuf);
-  }
+    int header[2] = { N, maxIt };
+    fwrite(header, sizeof(int), 2, fp);
 
-  cudaFree(d_p);
-  fclose(fp);
-  free(h_tmp);
-  free(posBuf);
+    Body *d_mine0, *d_mine1, *d_mine2, *d_mine3;
+    Body *d_all0,  *d_all1,  *d_all2,  *d_all3;
+    cudaEvent_t X0, X1, X2, X3;
+
+    cudaSetDevice(0);
+    cudaMalloc((void**)&d_mine0, numBytesChunk);
+    cudaMalloc((void**)&d_all0,  numBytesAll);
+    cudaEventCreate(&X0);
+
+    cudaSetDevice(1);
+    cudaMalloc((void**)&d_mine1, numBytesChunk);
+    cudaMalloc((void**)&d_all1,  numBytesAll);
+    cudaEventCreate(&X1);
+
+    cudaSetDevice(2);
+    cudaMalloc((void**)&d_mine2, numBytesChunk);
+    cudaMalloc((void**)&d_all2,  numBytesAll);
+    cudaEventCreate(&X2);
+
+    cudaSetDevice(3);
+    cudaMalloc((void**)&d_mine3, numBytesChunk);
+    cudaMalloc((void**)&d_all3,  numBytesAll);
+    cudaEventCreate(&X3);
+
+    cudaSetDevice(0); cudaMemcpyAsync(d_mine0, h_tmp + 0 * chunk, numBytesChunk, cudaMemcpyHostToDevice);
+    cudaSetDevice(1); cudaMemcpyAsync(d_mine1, h_tmp + 1 * chunk, numBytesChunk, cudaMemcpyHostToDevice);
+    cudaSetDevice(2); cudaMemcpyAsync(d_mine2, h_tmp + 2 * chunk, numBytesChunk, cudaMemcpyHostToDevice);
+    cudaSetDevice(3); cudaMemcpyAsync(d_mine3, h_tmp + 3 * chunk, numBytesChunk, cudaMemcpyHostToDevice);
+
+    for (int it = 0; it < maxIt; ++it) {
+        // GPU 0
+        cudaSetDevice(0);
+        cudaMemcpyAsync(d_all0, h_tmp, numBytesAll, cudaMemcpyHostToDevice);
+        ForceRows<<<nBlocks, nThreads>>>(d_mine0, d_all0, chunk, N, tstep);
+        UpdatePositions<<<nBlocks, nThreads>>>(d_mine0, chunk, tstep);
+        cudaMemcpyAsync(h_tmp + 0 * chunk, d_mine0, numBytesChunk, cudaMemcpyDeviceToHost);
+        cudaEventRecord(X0, 0);
+
+        // GPU 1
+        cudaSetDevice(1);
+        cudaMemcpyAsync(d_all1, h_tmp, numBytesAll, cudaMemcpyHostToDevice);
+        ForceRows<<<nBlocks, nThreads>>>(d_mine1, d_all1, chunk, N, tstep);
+        UpdatePositions<<<nBlocks, nThreads>>>(d_mine1, chunk, tstep);
+        cudaMemcpyAsync(h_tmp + 1 * chunk, d_mine1, numBytesChunk, cudaMemcpyDeviceToHost);
+        cudaEventRecord(X1, 0);
+
+        // GPU 2
+        cudaSetDevice(2);
+        cudaMemcpyAsync(d_all2, h_tmp, numBytesAll, cudaMemcpyHostToDevice);
+        ForceRows<<<nBlocks, nThreads>>>(d_mine2, d_all2, chunk, N, tstep);
+        UpdatePositions<<<nBlocks, nThreads>>>(d_mine2, chunk, tstep);
+        cudaMemcpyAsync(h_tmp + 2 * chunk, d_mine2, numBytesChunk, cudaMemcpyDeviceToHost);
+        cudaEventRecord(X2, 0);
+
+        // GPU 3
+        cudaSetDevice(3);
+        cudaMemcpyAsync(d_all3, h_tmp, numBytesAll, cudaMemcpyHostToDevice);
+        ForceRows<<<nBlocks, nThreads>>>(d_mine3, d_all3, chunk, N, tstep);
+        UpdatePositions<<<nBlocks, nThreads>>>(d_mine3, chunk, tstep);
+        cudaMemcpyAsync(h_tmp + 3 * chunk, d_mine3, numBytesChunk, cudaMemcpyDeviceToHost);
+        cudaEventRecord(X3, 0);
+
+        cudaSetDevice(0);
+        cudaEventSynchronize(X0);
+        cudaEventSynchronize(X1);
+        cudaEventSynchronize(X2);
+        cudaEventSynchronize(X3);
+
+        SavePositions(fp, h_tmp, N, posBuf);
+    }
+
+    // Liberar memoria y eventos en las 4 GPUs
+    cudaSetDevice(0); cudaFree(d_mine0); cudaFree(d_all0); cudaEventDestroy(X0);
+    cudaSetDevice(1); cudaFree(d_mine1); cudaFree(d_all1); cudaEventDestroy(X1);
+    cudaSetDevice(2); cudaFree(d_mine2); cudaFree(d_all2); cudaEventDestroy(X2);
+    cudaSetDevice(3); cudaFree(d_mine3); cudaFree(d_all3); cudaEventDestroy(X3);
+
+    fclose(fp);
+    cudaFreeHost(h_tmp);
+    free(posBuf);
 }
 
 int error(float a, float b) {

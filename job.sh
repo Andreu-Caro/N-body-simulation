@@ -24,11 +24,16 @@
 export PATH=/Soft/cuda/13.3/bin:$PATH
 export LD_LIBRARY_PATH=/Soft/cuda/13.3/lib64:$LD_LIBRARY_PATH
 
+export TMPDIR="$PWD/nsys_tmp_${SLURM_JOB_ID:-$$}"
+mkdir -p "$TMPDIR"
+
+
 #./nbody_rows.exe 4096 10 0 'S'
 #./nbody_cols.exe 4096 10 0 'S'
 #./nbody_elem.exe 4096 10 0 'S'
 ./nbody_4GPU.exe 4096 10 0 'S'
 
-#nsys nvprof --print-gpu-trace ./kernel00.exe 300000 N
-#nsys nvprof --print-gpu-trace ./kernel01.exe 300000 N
+nsys profile --output=report-cuda --force-overwrite=true --trace=cuda --stats=true ./nbody_4GPU.exe 65536 10 0 'N' && \
+nsys stats --force-export=true --report cuda_gpu_trace report-cuda.nsys-rep
 
+rm -rf "$TMPDIR"
